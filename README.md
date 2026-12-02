@@ -10,6 +10,11 @@ Telegram bot that creates temporary Gmail plus-address emails (`name+tag@gmail.c
 
 Keep `data/` on a persistent disk so aliases survive restarts.
 
+## Tests
+`python -m unittest discover -s tests -v`
+
+Telegram and IMAP are stubbed, so the suite runs offline without credentials and does not touch `data/`.
+
 ## Commands
 - `/new [tag]` create email (random tag if omitted)
 - `/list` active emails
