@@ -5,7 +5,7 @@ Telegram bot that creates temporary Gmail plus-address emails (`name+tag@gmail.c
 ## Setup
 1. Google Account: enable 2-Step Verification, create an App Password.
 2. Gmail Settings > Forwarding and POP/IMAP: enable IMAP.
-3. Put the `.env.example` values into your host's environment variables (never commit `.env`).
+3. Copy `.env.example` to `.env` and fill in your values; `bot.py` loads that file automatically, and real host environment variables take precedence over it. `.env` is gitignored, so never commit it.
 4. Run: `pip install -r requirements.txt && python bot.py` (or build the Dockerfile).
 
 Keep `data/` on a persistent disk so aliases survive restarts.

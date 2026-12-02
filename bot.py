@@ -8,16 +8,21 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
+from dotenv import load_dotenv
 from imap_tools import A, MailBox
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("gmail-otp-bot")
+
+# Loads the .env file next to bot.py; real environment variables win over it.
+load_dotenv(Path(__file__).resolve().with_name(".env"))
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER_ID = int(os.environ["OWNER_ID"])
