@@ -1,9 +1,8 @@
-"""Offline end-to-end tests for bot.py.
+"""Offline end-to-end tests.
 
-Everything inside bot.py runs for real here: config parsing, the SQLite
-storage, the aiogram handlers and the IMAP message pipeline. Only the two
-external services are stubbed, so the suite needs no credentials, no network
-and touches no production database.
+The real dispatcher, handlers, SQLite storage and mail pipeline run here; only
+the two external services (Telegram HTTP and IMAP) are replaced by fakes, so the
+suite needs no credentials or network.
 
 Run with:  .venv/bin/python -m unittest discover -s tests -v
 """
@@ -13,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -33,20 +33,25 @@ os.environ.update(
     POLL_SECONDS="1",
 )
 
-import bot  # noqa: E402  (env must be set before importing the bot)
 from aiogram import Bot  # noqa: E402
 from aiogram.client.session.base import BaseSession  # noqa: E402
-from aiogram.methods import SendMessage  # noqa: E402
-from aiogram.types import Chat, Message, Update, User  # noqa: E402
+from aiogram.exceptions import TelegramBadRequest  # noqa: E402
+from aiogram.methods import (  # noqa: E402
+    AnswerCallbackQuery, DeleteMyCommands, EditMessageText, SendMessage, SetChatMenuButton,
+)
+from aiogram.types import CallbackQuery, Chat, Message, Update, User  # noqa: E402
 from imap_tools import MailMessage  # noqa: E402
+
+from otpbot import config, db, extract, keyboards as kb, mail, views  # noqa: E402
+from otpbot.app import dp, setup_bot  # noqa: E402
 
 OWNER = 42
 STRANGER = 99
 ALIAS = "shohag+promo@gmail.com"
+VALID_STYLES = {"primary", "success", "danger", None}
 
 
-def raw_mail(to: str, subject: str, body: str, extra_headers: str = "",
-             content_type: str = "text/plain") -> bytes:
+def raw_mail(to, subject, body, extra_headers="", content_type="text/plain"):
     return (
         "From: Security <noreply@service.com>\r\n"
         f"To: {to}\r\n"
@@ -58,335 +63,482 @@ def raw_mail(to: str, subject: str, body: str, extra_headers: str = "",
     ).encode()
 
 
-def make_mail(raw: bytes, uid: str) -> MailMessage:
+def make_mail(raw, uid):
     msg = MailMessage.from_bytes(raw)
     msg.uid = uid
     return msg
 
 
-def make_update(text: str, user_id: int = OWNER) -> Update:
+def _message(text, user_id, message_id=1):
+    return Message(
+        message_id=message_id,
+        date=dt.datetime.now(dt.timezone.utc),
+        chat=Chat(id=user_id, type="private"),
+        from_user=User(id=user_id, is_bot=False, first_name="Tester"),
+        text=text,
+    )
+
+
+def text_update(text, user_id=OWNER):
+    return Update(update_id=1, message=_message(text, user_id))
+
+
+def callback_update(data, user_id=OWNER):
     return Update(
-        update_id=1,
-        message=Message(
-            message_id=1,
-            date=dt.datetime.now(dt.timezone.utc),
-            chat=Chat(id=user_id, type="private"),
+        update_id=2,
+        callback_query=CallbackQuery(
+            id="cb1",
             from_user=User(id=user_id, is_bot=False, first_name="Tester"),
-            text=text,
+            chat_instance="ci",
+            data=data,
+            message=_message("old", user_id, message_id=7),
         ),
     )
 
 
+def flatten(markup):
+    return [b for row in markup.inline_keyboard for b in row] if markup else []
+
+
 class FakeSession(BaseSession):
-    """Stands in for the aiohttp session and records outgoing sendMessage calls."""
+    """Records every Bot API call instead of talking to Telegram."""
 
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__()
-        self.sent: list[SendMessage] = []
+        self.calls = []
+        self.fail_next_send = None  # exception raised by the next sendMessage
 
-    async def close(self) -> None:
+    async def close(self):
         pass
 
-    async def make_request(self, bot: Bot, method, timeout: int | None = None):
-        if not isinstance(method, SendMessage):
-            raise AssertionError(f"unexpected Bot API call: {type(method).__name__}")
-        self.sent.append(method)
-        return Message(
-            message_id=len(self.sent),
-            date=dt.datetime.now(dt.timezone.utc),
-            chat=Chat(id=method.chat_id, type="private"),
-        )
+    async def make_request(self, bot, method, timeout=None):
+        if isinstance(method, SendMessage) and self.fail_next_send:
+            exc, self.fail_next_send = self.fail_next_send, None
+            raise exc
+        self.calls.append(method)
+        if isinstance(method, (SendMessage, EditMessageText)):
+            return Message(message_id=len(self.calls), date=dt.datetime.now(dt.timezone.utc),
+                           chat=Chat(id=OWNER, type="private"))
+        if isinstance(method, (AnswerCallbackQuery, DeleteMyCommands, SetChatMenuButton)):
+            return True
+        raise AssertionError(f"unexpected Bot API call: {type(method).__name__}")
 
     async def stream_content(self, url, headers=None, timeout=30, chunk_size=65536,
                              raise_for_status=True):
         raise AssertionError(f"unexpected file download: {url}")
-        yield b""  # unreachable: keeps this an async generator, as aiogram requires
+        yield b""
 
 
 class BotTestCase(unittest.IsolatedAsyncioTestCase):
-    """Real dispatcher, real handlers, empty database per test."""
-
-    async def asyncSetUp(self) -> None:
-        bot.init_db()
+    async def asyncSetUp(self):
+        db.init_db()
         for table in ("aliases", "messages", "meta"):
-            bot.run(f"DELETE FROM {table}")
+            db.run(f"DELETE FROM {table}")
         self.session = FakeSession()
         self.bot = Bot(token=os.environ["BOT_TOKEN"], session=self.session)
+        # A fresh FSM state per test.
+        dp.fsm.storage.storage.clear()
 
-    async def asyncTearDown(self) -> None:
+    async def asyncTearDown(self):
         await self.bot.session.close()
 
-    async def send(self, text: str, user_id: int = OWNER) -> None:
-        await bot.dp.feed_update(self.bot, make_update(text, user_id))
+    async def press(self, text, user_id=OWNER):
+        await dp.feed_update(self.bot, text_update(text, user_id))
+
+    async def tap(self, data, user_id=OWNER):
+        await dp.feed_update(self.bot, callback_update(data, user_id))
+
+    def calls_of(self, kind):
+        return [c for c in self.session.calls if isinstance(c, kind)]
 
     @property
-    def replies(self) -> list[str]:
-        return [m.text for m in self.session.sent]
+    def last(self):
+        """Last message sent or edited."""
+        shown = [c for c in self.session.calls if isinstance(c, (SendMessage, EditMessageText))]
+        return shown[-1]
+
+    def last_buttons(self):
+        return flatten(self.last.reply_markup)
 
 
-class TestCommandsOverTelegram(BotTestCase):
-    async def test_help_answers_owner_and_ignores_everyone_else(self):
-        await self.send("/start")
-        self.assertEqual(len(self.replies), 1)
-        self.assertIn("Temp Mail OTP Bot", self.replies[0])
+class TestKeyboards(unittest.TestCase):
+    def test_main_menu_is_persistent_and_colourful(self):
+        menu = kb.main_menu()
+        self.assertTrue(menu.is_persistent)
+        buttons = [b for row in menu.keyboard for b in row]
+        self.assertEqual({b.text for b in buttons}, set(kb.MENU_LABELS))
+        self.assertEqual({b.style for b in buttons if b.style}, {"primary", "success", "danger"})
+        self.assertTrue(all(b.style in VALID_STYLES for b in buttons))
 
-        await self.send("/start", user_id=STRANGER)
-        self.assertEqual(len(self.replies), 1, "non-owner messages must be ignored")
+    def test_inline_buttons_use_only_valid_styles_and_short_copy_text(self):
+        alias = {"id": 1, "address": ALIAS}
+        message = {"id": 1, "otp": "439-729", "links": "https://s.com/verify?t=1"}
+        markups = [
+            kb.new_email_menu(), kb.cancel_menu(), kb.create_first_menu(), kb.alias_card(alias),
+            kb.alias_list([alias]), kb.delete_menu([alias]), kb.confirm_delete(1),
+            kb.inbox([message]), kb.mail_card(message),
+        ]
+        for markup in markups:
+            for b in flatten(markup):
+                self.assertIn(b.style, VALID_STYLES, b.text)
+                if b.copy_text:
+                    self.assertTrue(1 <= len(b.copy_text.text) <= 256)
 
-    async def test_alias_lifecycle(self):
-        await self.send("/new TestTag")
-        self.assertIn("shohag+testtag@gmail.com", self.replies[-1],
-                      "tag should be lowercased and prefixed")
-        self.assertEqual(len(bot.active_aliases()), 1)
+    def test_mail_card_skips_unusable_links(self):
+        message = {"otp": None, "links": "ftp://x.com/verify\nhttps://ok.com/verify\n" + "https://a.com/" + "x" * 600}
+        urls = [b.url for b in flatten(kb.mail_card(message))]
+        self.assertEqual(urls, ["https://ok.com/verify"])
+        self.assertIsNone(kb.mail_card({"otp": None, "links": ""}))
 
-        await self.send("/new")
-        self.assertEqual(len(bot.active_aliases()), 2, "random tag should be generated")
-        random_addr = bot.active_aliases()[1]["address"]
 
-        await self.send("/list")
-        self.assertIn("shohag+testtag@gmail.com", self.replies[-1])
-        self.assertIn(random_addr, self.replies[-1])
+class TestOwnerOnly(BotTestCase):
+    async def test_strangers_are_ignored(self):
+        await self.press("/start", user_id=STRANGER)
+        await self.press(kb.BTN_NEW, user_id=STRANGER)
+        await self.tap("new:random", user_id=STRANGER)
+        self.assertEqual(self.session.calls, [])
+        self.assertEqual(db.active_aliases(), [])
 
-        await self.send("/delete 1")
-        self.assertIn("Deleted", self.replies[-1])
-        self.assertEqual([r["address"] for r in bot.run("SELECT address FROM aliases WHERE active=0")],
-                         ["shohag+testtag@gmail.com"])
-        self.assertEqual([r["address"] for r in bot.active_aliases()], [random_addr])
 
-        await self.send("/list")
-        self.assertNotIn("testtag", self.replies[-1])
+class TestButtonFlows(BotTestCase):
+    async def test_start_shows_welcome_with_the_keyboard(self):
+        await self.press("/start")
+        self.assertIn("Temp Mail OTP Bot", self.last.text)
+        self.assertEqual(self.last.reply_markup.keyboard[0][0].text, kb.BTN_NEW)
 
-    async def test_delete_reactivates_and_error_paths(self):
-        await self.send("/inbox")
-        self.assertEqual(self.replies[-1], "Inbox empty.")
+    async def test_random_email_flow(self):
+        await self.press(kb.BTN_NEW)
+        self.assertEqual({b.callback_data for b in self.last_buttons()},
+                         {"new:random", "new:custom", "cancel"})
+        await self.tap("new:random")
+        alias = db.active_aliases()[0]
+        self.assertIn(alias["address"], self.last.text)
+        self.assertIn(alias["address"], [b.copy_text.text for b in self.last_buttons() if b.copy_text])
+        self.assertTrue(alias["address"].startswith("shohag+") and alias["address"].endswith("@gmail.com"))
 
-        await self.send("/delete")
-        self.assertIn("Usage", self.replies[-1])
+    async def test_custom_name_flow_and_invalid_name(self):
+        await self.press(kb.BTN_NEW)
+        await self.tap("new:custom")
+        await self.press("!!!")
+        self.assertIn("no usable characters", self.last.text)
+        self.assertEqual(db.active_aliases(), [])
+        await self.press("Promo")
+        self.assertEqual([a["address"] for a in db.active_aliases()], [ALIAS])
+        self.assertIn(ALIAS, self.last.text)
+        # The flow is finished: further text is not taken as a name.
+        await self.press("other")
+        self.assertEqual(len(db.active_aliases()), 1)
+        self.assertIn("buttons", self.last.text)
 
-        await self.send("/delete nope")
-        self.assertEqual(self.replies[-1], "Not found.")
+    async def test_menu_button_during_naming_cancels_it(self):
+        await self.press(kb.BTN_NEW)
+        await self.tap("new:custom")
+        await self.press(kb.BTN_HELP)
+        self.assertIn("How it works", self.last.text)
+        await self.press("shouldnotbecreated")
+        self.assertEqual(db.active_aliases(), [])
 
-        await self.send("/new promo")
-        await self.send("/delete promo")
-        self.assertEqual(len(bot.active_aliases()), 0)
+    async def test_recreating_a_name_reactivates_instead_of_duplicating(self):
+        alias = db.create_alias("promo")
+        db.deactivate_alias(alias["id"])
+        await self.press(kb.BTN_NEW)
+        await self.tap("new:custom")
+        await self.press("promo")
+        self.assertEqual(len(db.run("SELECT id FROM aliases")), 1)
+        self.assertEqual(len(db.active_aliases()), 1)
 
-        await self.send("/new promo")
-        rows = bot.active_aliases()
-        self.assertEqual([r["address"] for r in rows], [ALIAS],
-                         "re-creating an existing tag must reactivate, not duplicate")
-        self.assertEqual(len(bot.run("SELECT id FROM aliases")), 1)
+    async def test_my_emails_empty_and_populated(self):
+        await self.press(kb.BTN_LIST)
+        self.assertIn("No active emails", self.last.text)
+        self.assertEqual(self.last_buttons()[0].callback_data, "new:menu")
+        db.create_alias("promo")
+        await self.press(kb.BTN_LIST)
+        self.assertIn(ALIAS, self.last.text)
+        self.assertEqual(self.last_buttons()[0].copy_text.text, ALIAS)
+
+    async def test_delete_flow_confirm_and_cancel(self):
+        alias = db.create_alias("promo")
+        await self.press(kb.BTN_DELETE)
+        self.assertIn(f"del:{alias['id']}", [b.callback_data for b in self.last_buttons()])
+        await self.tap(f"del:{alias['id']}")
+        self.assertIn("Delete", self.last.text)
+        await self.tap("cancel")
+        self.assertEqual(len(db.active_aliases()), 1, "cancel must not delete")
+        await self.tap(f"del:{alias['id']}")
+        await self.tap(f"delok:{alias['id']}")
+        self.assertEqual(db.active_aliases(), [])
+        self.assertIn("Deleted", self.last.text)
+
+    async def test_deleting_a_stale_alias_is_harmless(self):
+        await self.tap("del:999")
+        self.assertIn("no longer exists", self.last.text)
+        await self.tap("delok:999")
+        self.assertIn("no longer exists", self.last.text)
+
+    async def test_delete_with_nothing_to_delete(self):
+        await self.press(kb.BTN_DELETE)
+        self.assertIn("Nothing to delete", self.last.text)
+
+    async def test_inbox_empty_populated_view_and_refresh(self):
+        await self.press(kb.BTN_INBOX)
+        self.assertIn("empty", self.last.text)
+        mid = db.add_message(ALIAS, "a@b.com", "Your code", "483920", "body", ["https://s.com/verify"])
+        await self.press(kb.BTN_INBOX)
+        self.assertIn("483920", self.last.text)
+        copy = [b.copy_text.text for b in self.last_buttons() if b.copy_text]
+        self.assertEqual(copy, ["483920"])
+        await self.tap(f"msg:{mid}")
+        self.assertIn("🔑 OTP: <code>483920</code>", self.last.text)
+        await self.tap("inbox")
+        self.assertIsInstance(self.last, EditMessageText)
+        await self.tap("msg:12345")  # unknown id must not crash
+        self.assertEqual(len(self.calls_of(AnswerCallbackQuery)), 3)
+
+    async def test_help_reports_live_numbers(self):
+        db.create_alias("promo")
+        await self.press(kb.BTN_HELP)
+        self.assertIn("Active emails: <b>1</b>", self.last.text)
+        self.assertIn("shohag@gmail.com", self.last.text)
+
+    async def test_old_slash_commands_point_to_the_buttons(self):
+        await self.press("/new promo")
+        self.assertEqual(db.active_aliases(), [])
+        self.assertIn("buttons", self.last.text)
+
+    async def test_startup_removes_commands_and_shows_keyboard(self):
+        await setup_bot(self.bot)
+        self.assertEqual(len(self.calls_of(DeleteMyCommands)), 1)
+        self.assertEqual(self.last.chat_id, OWNER)
+        self.assertEqual(self.last.reply_markup.keyboard[0][0].text, kb.BTN_NEW)
 
 
 class TestMailPipeline(BotTestCase):
-    async def test_otp_mail_is_stored_and_forwarded_to_owner(self):
-        await self.send("/new promo")
-        msg = make_mail(
+    async def deliver(self, msg):
+        await asyncio.to_thread(mail.handle_message, msg, asyncio.get_running_loop(), self.bot)
+
+    async def test_otp_mail_is_stored_and_forwarded_with_buttons(self):
+        db.create_alias("promo")
+        await self.deliver(make_mail(
             raw_mail(ALIAS, "Your verification code",
-                     "Your verification code is 483920. "
-                     "Verify: https://service.com/verify?t=abc"),
-            uid="11",
-        )
+                     "Your verification code is 483920. Verify: https://service.com/verify?t=abc"), "11"))
+        row = db.run("SELECT * FROM messages")[0]
+        self.assertEqual((row["address"], row["otp"], row["notified"]), (ALIAS, "483920", 1))
+        self.assertIn("483920", self.last.text)
+        buttons = self.last_buttons()
+        self.assertEqual(buttons[0].copy_text.text, "483920")
+        self.assertEqual(buttons[1].url, "https://service.com/verify?t=abc")
+        self.assertTrue(self.last.link_preview_options.is_disabled)
 
-        await asyncio.to_thread(bot.handle_message, msg, asyncio.get_running_loop(), self.bot)
-
-        rows = bot.run("SELECT address, subject, otp FROM messages")
-        self.assertEqual([(r["address"], r["subject"], r["otp"]) for r in rows],
-                         [(ALIAS, "Your verification code", "483920")])
-        note = self.replies[-1]
-        self.assertIn(ALIAS, note)
-        self.assertIn("483920", note)
-        self.assertIn("https://service.com/verify?t=abc", note)
-
-    async def test_mail_for_inactive_alias_is_ignored(self):
-        await self.send("/new promo")
-        await self.send("/delete promo")
-        self.session.sent.clear()
-        msg = make_mail(raw_mail(ALIAS, "Code", "123456 is your code"), uid="12")
-
-        await asyncio.to_thread(bot.handle_message, msg, asyncio.get_running_loop(), self.bot)
-
-        self.assertEqual(bot.run("SELECT id FROM messages"), [])
-        self.assertEqual(self.replies, [])
+    async def test_inactive_alias_is_ignored(self):
+        alias = db.create_alias("promo")
+        db.deactivate_alias(alias["id"])
+        await self.deliver(make_mail(raw_mail(ALIAS, "Code", "123456 is your code"), "12"))
+        self.assertEqual(db.run("SELECT id FROM messages"), [])
+        self.assertEqual(self.session.calls, [])
 
     async def test_delivered_to_header_is_matched(self):
-        # Gmail rewrites To: for forwarded mail, so delivered-to is checked too.
-        await self.send("/new promo")
-        msg = make_mail(
+        db.create_alias("promo")
+        await self.deliver(make_mail(
             raw_mail("forwarded@example.com", "Login code", "123456 is your code",
-                     extra_headers=f"Delivered-To: {ALIAS}\r\n"),
-            uid="13",
-        )
+                     extra_headers=f"Delivered-To: {ALIAS}\r\n"), "13"))
+        self.assertEqual([r["otp"] for r in db.run("SELECT otp FROM messages")], ["123456"])
 
-        await asyncio.to_thread(bot.handle_message, msg, asyncio.get_running_loop(), self.bot)
+    async def test_failed_telegram_delivery_is_retried(self):
+        db.create_alias("promo")
+        self.session.fail_next_send = TelegramBadRequest(
+            method=SendMessage(chat_id=OWNER, text="x"), message="chat not found")
+        await self.deliver(make_mail(raw_mail(ALIAS, "Code", "Your code is 777888"), "14"))
+        self.assertEqual(db.run("SELECT notified FROM messages")[0]["notified"], 0)
+        self.assertEqual(self.session.calls, [])
+        await asyncio.to_thread(mail.retry_pending, asyncio.get_running_loop(), self.bot)
+        self.assertEqual(db.run("SELECT notified FROM messages")[0]["notified"], 1)
+        self.assertIn("777888", self.last.text)
+        await asyncio.to_thread(mail.retry_pending, asyncio.get_running_loop(), self.bot)
+        self.assertEqual(len(self.calls_of(SendMessage)), 1, "delivered mail must not be resent")
 
-        self.assertEqual([r["otp"] for r in bot.run("SELECT otp FROM messages")], ["123456"])
+    async def test_rejected_buttons_fall_back_to_plain_text(self):
+        db.create_alias("promo")
+        self.session.fail_next_send = TelegramBadRequest(
+            method=SendMessage(chat_id=OWNER, text="x"), message="BUTTON_URL_INVALID")
+        await self.deliver(make_mail(raw_mail(ALIAS, "Code", "Your code is 777888"), "15"))
+        self.assertEqual(db.run("SELECT notified FROM messages")[0]["notified"], 1)
+        self.assertIn("777888", self.last.text)
+        self.assertIsNone(self.last.reply_markup)
 
 
 class StopWorker(BaseException):
-    """Escapes the worker's `except Exception` retry loop to finish the test."""
+    """Escapes the worker's `except Exception` retry loop to end a test."""
 
 
 class FakeMailBox:
-    """imap_tools.MailBox stand-in that serves one deterministic poll cycle."""
-
-    uids_result: tuple[str, ...] = ()
-    messages: list[MailMessage] = []
-    logins: list[tuple[str, str, str]] = []
-    fetches: list[str] = []
+    uids_result = ()
+    messages = []
+    logins = []
+    fetches = []
 
     @classmethod
-    def reset(cls) -> None:
-        cls.uids_result = ()
-        cls.messages = []
-        cls.logins = []
-        cls.fetches = []
+    def reset(cls):
+        cls.uids_result, cls.messages, cls.logins, cls.fetches = (), [], [], []
 
-    def __init__(self, host: str) -> None:
+    def __init__(self, host):
         self.host = host
         self.client = SimpleNamespace(noop=lambda: None)
 
-    def login(self, user: str, password: str, folder: str = "INBOX") -> "FakeMailBox":
+    def login(self, user, password, folder="INBOX"):
         FakeMailBox.logins.append((user, password, folder))
         return self
 
-    def __enter__(self) -> "FakeMailBox":
+    def __enter__(self):
         return self
 
-    def __exit__(self, *exc) -> bool:
+    def __exit__(self, *exc):
         return False
 
-    def uids(self) -> tuple[str, ...]:
+    def uids(self):
         return FakeMailBox.uids_result
 
-    def fetch(self, criteria, mark_seen: bool = False, **kwargs):
+    def fetch(self, criteria, mark_seen=False, **kwargs):
         FakeMailBox.fetches.append(str(criteria))
         return list(FakeMailBox.messages)
 
 
-def _stop_sleep(_seconds: float) -> None:
+def _stop_sleep(_seconds):
     raise StopWorker
 
 
 class TestMailWorker(BotTestCase):
-    async def run_worker(self) -> None:
-        self.session.sent.clear()
-        fake_time = SimpleNamespace(sleep=_stop_sleep)
-        with mock.patch.object(bot, "MailBox", FakeMailBox), \
-                mock.patch.object(bot, "time", fake_time):
-            with self.assertRaises(StopWorker):
-                await asyncio.to_thread(bot.mail_worker, asyncio.get_running_loop(), self.bot)
-
-    async def asyncSetUp(self) -> None:
+    async def asyncSetUp(self):
         await super().asyncSetUp()
         FakeMailBox.reset()
-        await self.send("/new promo")
+        db.create_alias("promo")
+
+    async def run_worker(self, mailbox=FakeMailBox):
+        with mock.patch.object(mail, "MailBox", mailbox), mock.patch.object(mail.time, "sleep", _stop_sleep):
+            with self.assertRaises(StopWorker):
+                await asyncio.to_thread(mail.mail_worker, asyncio.get_running_loop(), self.bot)
 
     async def test_worker_logs_in_and_processes_new_mail(self):
         FakeMailBox.uids_result = ("9",)
-        FakeMailBox.messages = [
-            make_mail(raw_mail(ALIAS, "Your code", "Your code is 778899"), uid="10")
-        ]
-
+        FakeMailBox.messages = [make_mail(raw_mail(ALIAS, "Your code", "Your code is 778899"), "10")]
         await self.run_worker()
-
-        self.assertEqual(FakeMailBox.logins,
-                         [("shohag@gmail.com", "testapppassword", "INBOX")],
-                         "app password must be used with spaces stripped")
-        self.assertIn("UID 10:*", FakeMailBox.fetches[0], "must resume past the last uid")
-        self.assertEqual(bot.get_meta("last_uid"), "10")
-        self.assertEqual([r["otp"] for r in bot.run("SELECT otp FROM messages")], ["778899"])
-        self.assertIn("778899", self.replies[-1])
+        self.assertEqual(FakeMailBox.logins, [("shohag@gmail.com", "testapppassword", "INBOX")])
+        self.assertIn("UID 10:*", FakeMailBox.fetches[0])
+        self.assertEqual(db.get_meta("last_uid"), "10")
+        self.assertIn("778899", self.last.text)
 
     async def test_first_run_skips_mail_older_than_latest_uid(self):
         FakeMailBox.uids_result = ("5",)
-        FakeMailBox.messages = [
-            make_mail(raw_mail(ALIAS, "Old code", "Your code is 111111"), uid="3")
-        ]
-
+        FakeMailBox.messages = [make_mail(raw_mail(ALIAS, "Old", "Your code is 111111"), "3")]
         await self.run_worker()
+        self.assertEqual(db.get_meta("last_uid"), "5")
+        self.assertEqual(db.run("SELECT id FROM messages"), [])
 
-        self.assertEqual(bot.get_meta("last_uid"), "5")
-        self.assertEqual(bot.run("SELECT id FROM messages"), [], "old mail must not be imported")
-        self.assertEqual(self.replies, [])
+    async def test_worker_resends_undelivered_mail_on_start(self):
+        db.add_message(ALIAS, "a@b.com", "Earlier", "424242", "body", [])
+        FakeMailBox.uids_result = ("1",)
+        await self.run_worker()
+        self.assertIn("424242", self.last.text)
+        self.assertEqual(db.run("SELECT notified FROM messages")[0]["notified"], 1)
 
     async def test_imap_failure_is_retried_not_fatal(self):
-        fake_time = SimpleNamespace(sleep=_stop_sleep)
-
-        def boom(*_args, **_kwargs):
+        def boom(*_a, **_k):
             raise OSError("imap down")
-
-        with mock.patch.object(bot, "MailBox", boom), mock.patch.object(bot, "time", fake_time):
-            with self.assertRaises(StopWorker):
-                await asyncio.to_thread(bot.mail_worker, asyncio.get_running_loop(), self.bot)
+        await self.run_worker(mailbox=boom)
 
 
-class TestConfigAndParsing(unittest.TestCase):
+class TestStorage(unittest.TestCase):
+    def test_old_database_is_migrated_and_old_rows_count_as_delivered(self):
+        path = os.path.join(tempfile.mkdtemp(), "old.db")
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, address TEXT NOT NULL,"
+                     " sender TEXT, subject TEXT, otp TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        conn.execute("INSERT INTO messages(address, otp) VALUES('a@b.com','1234')")
+        conn.commit()
+        conn.close()
+        with mock.patch.object(config, "DB_PATH", path):
+            db.init_db()
+            db.init_db()  # idempotent
+            row = db.run("SELECT * FROM messages")[0]
+            self.assertEqual(row["notified"], 1)
+            self.assertEqual(db.pending_messages(), [])
+            self.assertIn("body", row.keys())
+
+    def test_normalize_tag(self):
+        self.assertEqual(db.normalize_tag("  Te$st.Tag_1 "), "test.tag_1")
+        self.assertEqual(db.normalize_tag("x" * 50), "x" * 30)
+        self.assertEqual(db.normalize_tag("!!!"), "")
+
+
+class TestConfig(unittest.TestCase):
     def test_env_config_is_parsed(self):
-        self.assertEqual(bot.OWNER_ID, OWNER)
-        self.assertEqual(bot.BASE, "shohag")
-        self.assertEqual(bot.DOMAIN, "gmail.com")
-        self.assertEqual(bot.GMAIL_APP_PASSWORD, "testapppassword")
-        self.assertEqual(bot.POLL_SECONDS, 1)
+        self.assertEqual(config.OWNER_ID, OWNER)
+        self.assertEqual((config.BASE, config.DOMAIN), ("shohag", "gmail.com"))
+        self.assertEqual(config.GMAIL_APP_PASSWORD, "testapppassword")
+        self.assertEqual(config.POLL_SECONDS, 1)
 
+
+class TestExtraction(unittest.TestCase):
     def test_extract_otp(self):
-        self.assertEqual(bot.extract_otp("Your verification code",
-                                         "Your verification code is 483920."), "483920")
-        self.assertEqual(bot.extract_otp("", "123456 is your code"), "123456")
-        self.assertEqual(bot.extract_otp("", "আপনার কোড ৯৮৭৬৫৪"), "৯৮৭৬৫৪")
-        self.assertIsNone(bot.extract_otp("Hello", "no digits in this message"))
+        self.assertEqual(extract.extract_otp("Your verification code",
+                                             "Your verification code is 483920."), "483920")
+        self.assertEqual(extract.extract_otp("", "123456 is your code"), "123456")
+        self.assertEqual(extract.extract_otp("", "আপনার কোড ৯৮৭৬৫৪"), "৯৮৭৬৫৪")
+        self.assertIsNone(extract.extract_otp("Hello", "no digits in this message"))
+
+    def test_codes_with_separators_are_extracted_intact(self):
+        for code in ("439-729", "439 729", "1234-5678", "839475", "83947521"):
+            with self.subTest(code=code):
+                self.assertEqual(extract.extract_otp("", f"Your confirmation code: {code}"), code)
+
+    def test_dates_are_not_mistaken_for_codes(self):
+        self.assertIsNone(extract.extract_otp("", "Your code expired on 2026-12-02."))
 
     def test_extract_links_keeps_verification_links_only(self):
         msg = MailMessage.from_bytes(raw_mail(
             ALIAS, "Verify",
             "Open https://service.com/verify?t=abc or https://service.com/confirm "
-            "or https://cdn.example.com/logo.png",
-        ))
-        self.assertEqual(bot.extract_links(msg),
+            "or https://cdn.example.com/logo.png"))
+        self.assertEqual(extract.extract_links(msg),
                          ["https://service.com/verify?t=abc", "https://service.com/confirm"])
 
+    def test_links_inside_href_attributes_are_found(self):
+        html = ("<style>a { background: url(https://cdn.com/verify.png) }</style>"
+                "<p><a href=\"https://service.com/verify?token=abc&amp;x=1\">Verify</a>"
+                "<a href='https://service.com/reset?t=9'>Reset</a></p>")
+        msg = MailMessage.from_bytes(raw_mail(ALIAS, "Hi", html, content_type="text/html"))
+        self.assertEqual(extract.extract_links(msg),
+                         ["https://service.com/verify?token=abc&x=1", "https://service.com/reset?t=9"])
+
     def test_body_text_strips_html_and_unescapes(self):
-        msg = MailMessage.from_bytes(raw_mail(
-            ALIAS, "Hi", "<p>Hello&nbsp;&amp; welcome</p>", content_type="text/html"))
-        self.assertEqual(bot.body_text(msg), "Hello & welcome")
+        msg = MailMessage.from_bytes(raw_mail(ALIAS, "Hi", "<p>Hello&nbsp;&amp; welcome</p>",
+                                              content_type="text/html"))
+        self.assertEqual(extract.body_text(msg), "Hello & welcome")
 
     def test_body_text_drops_stylesheet_and_script_content(self):
-        html = (
-            "<html><head><style>td { color: #333333; } a { color: #0867ec }</style>"
-            "<script>var x = 888888;</script></head>"
-            "<body><p>Hello&nbsp;&amp; welcome</p></body></html>"
-        )
+        html = ("<html><head><style>td { color: #333333; } a { color: #0867ec }</style>"
+                "<script>var x = 888888;</script></head><body><p>Hello&nbsp;&amp; welcome</p></body></html>")
         msg = MailMessage.from_bytes(raw_mail(ALIAS, "Hi", html, content_type="text/html"))
-        text = bot.body_text(msg)
-        self.assertEqual(text, "Hello & welcome")
-        for css_digit in ("333333", "0867", "888888"):
-            self.assertNotIn(css_digit, text, f"CSS/script content leaked into body text")
+        self.assertEqual(extract.body_text(msg), "Hello & welcome")
 
     def test_html_only_mail_with_css_colors_uses_the_real_code(self):
-        # Regression: this is the shape of a real Grok confirmation mail, which is
-        # HTML-only and styles text with color:#333333. The bot used to report the
-        # colour as the OTP instead of the dashed code.
-        html = (
-            "<html><head><style>"
-            "body { color: #333333; line-height: 24px; } a { color: #0867ec; }"
-            ".footer { color: #888888; }</style></head><body>"
-            "<table><tr><td style=\"font-weight: bold\">439-729</td></tr></table>"
-            "<p>Enter this code to confirm your account.</p>"
-            "</body></html>"
-        )
-        msg = MailMessage.from_bytes(raw_mail(
-            ALIAS, "Grok confirmation code: 439-729", html, content_type="text/html"))
-        self.assertFalse(msg.text, "the regression depends on an HTML-only mail")
-        self.assertEqual(
-            bot.extract_otp(msg.subject, bot.body_text(msg)), "439-729")
+        # Regression: a real Grok mail is HTML-only and styled with color:#333333.
+        html = ("<html><head><style>body { color: #333333; line-height: 24px; } a { color: #0867ec; }"
+                ".footer { color: #888888; }</style></head><body>"
+                "<table><tr><td style=\"font-weight: bold\">439-729</td></tr></table>"
+                "<p>Enter this code to confirm your account.</p></body></html>")
+        msg = MailMessage.from_bytes(raw_mail(ALIAS, "Grok confirmation code: 439-729", html,
+                                              content_type="text/html"))
+        self.assertFalse(msg.text)
+        self.assertEqual(extract.extract_otp(msg.subject, extract.body_text(msg)), "439-729")
 
-    def test_codes_with_separators_are_extracted_intact(self):
-        for code in ("439-729", "439 729", "1234-5678", "839475", "83947521"):
-            with self.subTest(code=code):
-                self.assertEqual(
-                    bot.extract_otp("", f"Your confirmation code: {code}"), code)
 
-    def test_dates_are_not_mistaken_for_codes(self):
-        self.assertIsNone(bot.extract_otp("", "Your code expired on 2026-12-02."))
+class TestViews(unittest.TestCase):
+    def test_mail_text_escapes_html(self):
+        row = {"address": ALIAS, "sender": "<b>x</b>", "subject": "<i>s</i>", "otp": None,
+               "body": "a < b & c", "links": ""}
+        text = views.mail(row)
+        self.assertNotIn("<b>x</b>", text)
+        self.assertIn("a &lt; b &amp; c", text)
 
 
 if __name__ == "__main__":
