@@ -77,32 +77,52 @@ def set_meta(key, value):
 
 
 # ---------- OTP / link extraction ----------
+# A code is 4-8 digits, optionally split by a space or dash ("439-729", "1234-5678").
+# Alternation order matters: the grouped forms are tried before the bare digits so a
+# whole split code is captured instead of only its first half.
+SEP = r"[\s\u2013\u2014-]"
+CODE = rf"\d{{4}}{SEP}\d{{4}}|\d{{4,8}}|\d{{3}}{SEP}?\d{{3}}(?:{SEP}?\d{{2,3}})?"
 OTP_PATTERNS = [
-    re.compile(r"(?i)(?:code|otp|pin|passcode|verification|কোড)[^\d]{0,40}(\d{4,8})"),
-    re.compile(r"(?i)(\d{4,8})[^\d]{0,20}(?:is your|is the)"),
+    re.compile(rf"(?i)(?:code|otp|pin|passcode|verification|কোড)[^\d]{{0,40}}({CODE})"),
+    re.compile(rf"(?i)({CODE})[^\d]{{0,20}}(?:is your|is the)"),
     re.compile(r"\b(\d{6})\b"),
     re.compile(r"\b(\d{4,8})\b"),
 ]
 LINK_RE = re.compile(r"https?://[^\s<>\"')]+")
 LINK_KEYWORDS = ("verify", "confirm", "activate", "token", "auth", "login", "reset")
+YEAR_RE = re.compile(r"(?:19|20)\d{2}")
+
+# Stylesheets and scripts carry digits (e.g. "color: #333333") that are not codes.
+STYLE_SCRIPT_RE = re.compile(r"(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>")
+COMMENT_RE = re.compile(r"(?s)<!--.*?-->")
+TAG_RE = re.compile(r"<[^>]+>")
+
+
+def html_to_text(raw: str) -> str:
+    raw = COMMENT_RE.sub(" ", raw)
+    raw = STYLE_SCRIPT_RE.sub(" ", raw)
+    return html.unescape(TAG_RE.sub(" ", raw))
 
 
 def body_text(msg) -> str:
-    text = msg.text or re.sub(r"<[^>]+>", " ", msg.html or "")
-    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+    text = msg.text or html_to_text(msg.html or "")
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def extract_otp(subject: str, text: str):
     for source in (subject or "", text):
         for pat in OTP_PATTERNS:
-            m = pat.search(source)
-            if m:
-                return m.group(1)
+            for m in pat.finditer(source):
+                code = m.group(1)
+                # A 19xx/20xx number in a mail is a date or copyright line, not a code.
+                if YEAR_RE.fullmatch(code):
+                    continue
+                return code
     return None
 
 
 def extract_links(msg):
-    raw = html.unescape((msg.text or "") + " " + (msg.html or ""))
+    raw = html.unescape(msg.text or "") + " " + html_to_text(msg.html or "")
     out = []
     for url in LINK_RE.findall(raw):
         if any(k in url.lower() for k in LINK_KEYWORDS) and url not in out:

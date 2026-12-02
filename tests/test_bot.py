@@ -349,6 +349,45 @@ class TestConfigAndParsing(unittest.TestCase):
             ALIAS, "Hi", "<p>Hello&nbsp;&amp; welcome</p>", content_type="text/html"))
         self.assertEqual(bot.body_text(msg), "Hello & welcome")
 
+    def test_body_text_drops_stylesheet_and_script_content(self):
+        html = (
+            "<html><head><style>td { color: #333333; } a { color: #0867ec }</style>"
+            "<script>var x = 888888;</script></head>"
+            "<body><p>Hello&nbsp;&amp; welcome</p></body></html>"
+        )
+        msg = MailMessage.from_bytes(raw_mail(ALIAS, "Hi", html, content_type="text/html"))
+        text = bot.body_text(msg)
+        self.assertEqual(text, "Hello & welcome")
+        for css_digit in ("333333", "0867", "888888"):
+            self.assertNotIn(css_digit, text, f"CSS/script content leaked into body text")
+
+    def test_html_only_mail_with_css_colors_uses_the_real_code(self):
+        # Regression: this is the shape of a real Grok confirmation mail, which is
+        # HTML-only and styles text with color:#333333. The bot used to report the
+        # colour as the OTP instead of the dashed code.
+        html = (
+            "<html><head><style>"
+            "body { color: #333333; line-height: 24px; } a { color: #0867ec; }"
+            ".footer { color: #888888; }</style></head><body>"
+            "<table><tr><td style=\"font-weight: bold\">439-729</td></tr></table>"
+            "<p>Enter this code to confirm your account.</p>"
+            "</body></html>"
+        )
+        msg = MailMessage.from_bytes(raw_mail(
+            ALIAS, "Grok confirmation code: 439-729", html, content_type="text/html"))
+        self.assertFalse(msg.text, "the regression depends on an HTML-only mail")
+        self.assertEqual(
+            bot.extract_otp(msg.subject, bot.body_text(msg)), "439-729")
+
+    def test_codes_with_separators_are_extracted_intact(self):
+        for code in ("439-729", "439 729", "1234-5678", "839475", "83947521"):
+            with self.subTest(code=code):
+                self.assertEqual(
+                    bot.extract_otp("", f"Your confirmation code: {code}"), code)
+
+    def test_dates_are_not_mistaken_for_codes(self):
+        self.assertIsNone(bot.extract_otp("", "Your code expired on 2026-12-02."))
+
 
 if __name__ == "__main__":
     unittest.main()
