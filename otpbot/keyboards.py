@@ -18,7 +18,8 @@ BTN_LIST = "📋 My Emails"
 BTN_INBOX = "📥 Inbox"
 BTN_DELETE = "🗑 Delete Email"
 BTN_HELP = "ℹ️ Help"
-MENU_LABELS = (BTN_NEW, BTN_LIST, BTN_INBOX, BTN_DELETE, BTN_HELP)
+BTN_TOTP = "🔐 2FA কোড"
+MENU_LABELS = (BTN_NEW, BTN_LIST, BTN_INBOX, BTN_DELETE, BTN_TOTP, BTN_HELP)
 
 MAX_BUTTON_URL = 512
 
@@ -29,6 +30,7 @@ def main_menu() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text=BTN_NEW, style=SUCCESS), KeyboardButton(text=BTN_LIST, style=PRIMARY)],
             [KeyboardButton(text=BTN_INBOX, style=PRIMARY), KeyboardButton(text=BTN_DELETE, style=DANGER)],
+            [KeyboardButton(text=BTN_TOTP, style=SUCCESS)],
             [KeyboardButton(text=BTN_HELP)],
         ],
         resize_keyboard=True,
@@ -114,3 +116,17 @@ def mail_card(message) -> InlineKeyboardMarkup | None:
         if is_button_url(url):
             rows.append([InlineKeyboardButton(text=f"🔗 Open link {i}", url=url, style=PRIMARY)])
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+def totp_setup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[_cb("➕ Authenticator key যোগ করুন", "totp:add", SUCCESS)]])
+
+
+def totp_code() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_cb("🔄 কোড নতুন করুন", "totp:code", PRIMARY), _cb("🗑 Key মুছুন", "totp:remove", DANGER)],
+    ])
+
+
+def totp_cancel() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[_cb("✖ Cancel", "cancel", DANGER)]])

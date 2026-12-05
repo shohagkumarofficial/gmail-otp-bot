@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -37,10 +38,11 @@ from aiogram import Bot  # noqa: E402
 from aiogram.client.session.base import BaseSession  # noqa: E402
 from aiogram.exceptions import TelegramBadRequest  # noqa: E402
 from aiogram.methods import (  # noqa: E402
-    AnswerCallbackQuery, DeleteMyCommands, EditMessageText, SendMessage, SetChatMenuButton,
+    AnswerCallbackQuery, DeleteMessage, DeleteMyCommands, EditMessageText, SendMessage, SetChatMenuButton,
 )
 from aiogram.types import CallbackQuery, Chat, Message, Update, User  # noqa: E402
 from imap_tools import MailMessage  # noqa: E402
+import pyotp  # noqa: E402
 
 from otpbot import config, db, extract, keyboards as kb, mail, views  # noqa: E402
 from otpbot.app import dp, setup_bot  # noqa: E402
@@ -119,7 +121,7 @@ class FakeSession(BaseSession):
         if isinstance(method, (SendMessage, EditMessageText)):
             return Message(message_id=len(self.calls), date=dt.datetime.now(dt.timezone.utc),
                            chat=Chat(id=OWNER, type="private"))
-        if isinstance(method, (AnswerCallbackQuery, DeleteMyCommands, SetChatMenuButton)):
+        if isinstance(method, (AnswerCallbackQuery, DeleteMessage, DeleteMyCommands, SetChatMenuButton)):
             return True
         raise AssertionError(f"unexpected Bot API call: {type(method).__name__}")
 
@@ -294,6 +296,30 @@ class TestButtonFlows(BotTestCase):
         await self.tap("msg:12345")  # unknown id must not crash
         self.assertEqual(len(self.calls_of(AnswerCallbackQuery)), 3)
 
+    async def test_authenticator_key_generates_and_removes_totp_code(self):
+        secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            config, "DB_PATH", os.path.join(tmp, "totp.db")
+        ):
+            db.init_db()
+            await self.press(kb.BTN_TOTP)
+            await self.tap("totp:add")
+            await self.press("NOT-A-VALID-KEY!!")
+            self.assertIn("সঠিক নয়", self.last.text)
+            self.assertIsNone(db.get_totp_secret())
+            await self.press(secret)
+            self.assertEqual(db.get_totp_secret(), secret)
+            code = re.search(r"<code>(\d{6})</code>", self.last.text).group(1)
+            self.assertTrue(pyotp.TOTP(secret).verify(code, valid_window=1))
+            stored = db.run("SELECT secret FROM totp_accounts WHERE id=1")[0]["secret"]
+            self.assertNotEqual(stored, secret)
+            self.assertTrue(self.calls_of(DeleteMessage))
+            key_path = os.path.join(tmp, "totp.db.totp.key")
+            self.assertEqual(os.stat(key_path).st_mode & 0o777, 0o600)
+            await self.tap("totp:remove")
+            self.assertIsNone(db.get_totp_secret())
+            self.assertFalse(os.path.exists(key_path))
+
     async def test_help_reports_live_numbers(self):
         db.create_alias("promo")
         await self.press(kb.BTN_HELP)
@@ -467,6 +493,20 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(db.normalize_tag("  Te$st.Tag_1 "), "test.tag_1")
         self.assertEqual(db.normalize_tag("x" * 50), "x" * 30)
         self.assertEqual(db.normalize_tag("!!!"), "")
+
+    def test_totp_secret_is_encrypted_in_sqlite(self):
+        secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            config, "DB_PATH", os.path.join(tmp, "totp.db")
+        ):
+            db.init_db()
+            db.set_totp_secret(secret)
+            self.assertEqual(db.get_totp_secret(), secret)
+            self.assertNotEqual(db.run("SELECT secret FROM totp_accounts WHERE id=1")[0]["secret"], secret)
+            os.unlink(os.path.join(tmp, "totp.db.totp.key"))
+            with self.assertRaisesRegex(RuntimeError, "encryption key is missing or invalid"):
+                db.get_totp_secret()
+            self.assertFalse(os.path.exists(os.path.join(tmp, "totp.db.totp.key")))
 
 
 class TestConfig(unittest.TestCase):

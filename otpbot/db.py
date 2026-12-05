@@ -4,6 +4,9 @@ import os
 import re
 import sqlite3
 from contextlib import closing
+from pathlib import Path
+
+from cryptography.fernet import Fernet, InvalidToken
 
 from . import config
 
@@ -36,6 +39,12 @@ def init_db():
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"""
     )
     run("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+    run(
+        """CREATE TABLE IF NOT EXISTS totp_accounts(
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            secret TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"""
+    )
     # Columns added after the first release. Rows that predate `notified`
     # were already delivered, hence the default of 1.
     existing = {r["name"] for r in run("PRAGMA table_info(messages)")}
@@ -46,6 +55,49 @@ def init_db():
     ):
         if column not in existing:
             run(f"ALTER TABLE messages ADD COLUMN {column} {ddl}")
+
+
+def get_totp_secret():
+    rows = run("SELECT secret FROM totp_accounts WHERE id=1")
+    if not rows:
+        return None
+    try:
+        return _totp_cipher(create=False).decrypt(rows[0]["secret"].encode("ascii")).decode("ascii")
+    except (FileNotFoundError, InvalidToken, ValueError, UnicodeError) as exc:
+        raise RuntimeError("The TOTP encryption key is missing or invalid; restore it before using stored codes.") from exc
+
+
+def _totp_cipher(*, create: bool = True):
+    """Load a private key stored separately from the encrypted SQLite value."""
+    db_path = Path(config.DB_PATH)
+    key_path = db_path.with_name(db_path.name + ".totp.key")
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        key = key_path.read_bytes()
+    else:
+        if not create:
+            os.close(fd)
+            key_path.unlink(missing_ok=True)
+            raise FileNotFoundError(key_path)
+        key = Fernet.generate_key()
+        with os.fdopen(fd, "wb") as key_file:
+            key_file.write(key)
+            key_file.flush()
+            os.fsync(key_file.fileno())
+    return Fernet(key)
+
+
+def set_totp_secret(secret: str):
+    encrypted = _totp_cipher().encrypt(secret.encode("ascii")).decode("ascii")
+    run("INSERT OR REPLACE INTO totp_accounts(id, secret) VALUES(1, ?)", (encrypted,))
+
+
+def delete_totp_secret():
+    run("DELETE FROM totp_accounts WHERE id=1")
+    db_path = Path(config.DB_PATH)
+    db_path.with_name(db_path.name + ".totp.key").unlink(missing_ok=True)
 
 
 # ---------- meta ----------
