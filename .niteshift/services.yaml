@@ -3,6 +3,8 @@
 services:
   - name: bot
     command: exec .venv/bin/python bot.py
+    # Stay stopped across Niteshift starts; start explicitly with `ns services start bot`.
+    autostart: false
     restart: on-failure
     environment:
       - name: BOT_TOKEN
