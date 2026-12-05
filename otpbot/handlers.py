@@ -1,9 +1,10 @@
 """Telegram handlers: everything is driven by buttons, only /start is a command."""
 
 import secrets
+import pyotp
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -14,6 +15,10 @@ from . import config, db, keyboards as kb, views
 
 class NewEmail(StatesGroup):
     name = State()
+
+
+class TotpSetup(StatesGroup):
+    secret = State()
 
 
 router = Router(name="owner")
@@ -61,6 +66,18 @@ async def show_inbox(m: Message, state: FSMContext):
     await m.answer(views.inbox(messages), reply_markup=kb.inbox(messages))
 
 
+@router.message(F.text == kb.BTN_TOTP)
+async def show_totp(m: Message, state: FSMContext):
+    await state.clear()
+    secret = db.get_totp_secret()
+    if not secret:
+        return await m.answer(
+            "🔐 <b>Authenticator কোড</b>\n\nশুরু করতে Authenticator app-এর setup key যোগ করুন।",
+            reply_markup=kb.totp_setup(),
+        )
+    await m.answer(views.totp_code(pyotp.TOTP(secret).now()), reply_markup=kb.totp_code())
+
+
 @router.message(F.text == kb.BTN_DELETE)
 async def delete_email(m: Message, state: FSMContext):
     await state.clear()
@@ -81,6 +98,56 @@ async def help_(m: Message, state: FSMContext):
 async def cb_new_menu(cb: CallbackQuery):
     await _edit(cb, "➕ <b>New email</b>\nHow should it be named?", kb.new_email_menu())
     await cb.answer()
+
+
+@router.callback_query(F.data == "totp:add")
+async def cb_totp_add(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(TotpSetup.secret)
+    await _edit(
+        cb,
+        "🔐 <b>Authenticator key যোগ করুন</b>\n\nAuthenticator app-এর Base32 setup key পাঠান। সংরক্ষণের আগে সেটি যাচাই করা হবে।",
+        kb.totp_cancel(),
+    )
+    await cb.answer()
+
+
+@router.message(TotpSetup.secret, F.text)
+async def got_totp_secret(m: Message, state: FSMContext):
+    secret = "".join(m.text.split()).upper()
+    try:
+        totp = pyotp.TOTP(secret)
+        totp.now()
+    except (ValueError, TypeError):
+        return await m.answer("Setup key-টি সঠিক নয়। আবার Base32 key পাঠান।", reply_markup=kb.totp_cancel())
+    db.set_totp_secret(secret)
+    await state.clear()
+    try:
+        await m.delete()
+    except TelegramAPIError:
+        await m.answer(
+            "✅ Authenticator key সংরক্ষিত। এই chat থেকে setup key-সহ message-টি মুছে দিন।",
+            reply_markup=kb.totp_code(),
+        )
+    else:
+        await m.answer("✅ Authenticator key সংরক্ষিত; setup key-সহ message মুছে দেওয়া হয়েছে।", reply_markup=kb.totp_code())
+    await m.answer(views.totp_code(totp.now()), reply_markup=kb.totp_code())
+
+
+@router.callback_query(F.data == "totp:code")
+async def cb_totp_code(cb: CallbackQuery):
+    secret = db.get_totp_secret()
+    if not secret:
+        await cb.answer("কোনো Authenticator key নেই")
+        return await _edit(cb, "এখনো Authenticator key যোগ করা হয়নি।", kb.totp_setup())
+    await _edit(cb, views.totp_code(pyotp.TOTP(secret).now()), kb.totp_code())
+    await cb.answer("কোড নতুন করা হয়েছে")
+
+
+@router.callback_query(F.data == "totp:remove")
+async def cb_totp_remove(cb: CallbackQuery):
+    db.delete_totp_secret()
+    await _edit(cb, "🗑 Authenticator key মুছে দেওয়া হয়েছে।", kb.totp_setup())
+    await cb.answer("মুছে দেওয়া হয়েছে")
 
 
 @router.callback_query(F.data == "new:random")

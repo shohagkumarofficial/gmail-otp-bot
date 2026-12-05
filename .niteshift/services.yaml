@@ -1,0 +1,27 @@
+# This is a polling worker: no HTTP port, preview, or inbound tunnel is needed.
+# Use a dedicated development bot token; Telegram allows only one polling instance.
+services:
+  - name: bot
+    command: exec .venv/bin/python bot.py
+    # Stay stopped across Niteshift starts; start explicitly with `ns services start bot`.
+    autostart: false
+    restart: on-failure
+    environment:
+      - name: BOT_TOKEN
+        secret: BOT_TOKEN
+      - name: OWNER_ID
+        secret: OWNER_ID
+      - name: GMAIL_USER
+        secret: GMAIL_USER
+      - name: GMAIL_APP_PASSWORD
+        secret: GMAIL_APP_PASSWORD
+      - name: DB_PATH
+        value: /data/gmail-otp-bot/bot.db
+      - name: POLL_SECONDS
+        value: "10"
+      - name: IMAP_HOST
+        value: imap.gmail.com
+      - name: PYTHONUNBUFFERED
+        value: "1"
+      - name: PYTHONDONTWRITEBYTECODE
+        value: "1"

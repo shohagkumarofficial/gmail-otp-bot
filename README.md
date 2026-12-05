@@ -15,6 +15,7 @@ message box, and every message the bot sends carries its own action buttons.
 | 🔵 **📋 My Emails** | List active addresses, tap one to copy it |
 | 🔵 **📥 Inbox** | Last 10 mails, one-tap **copy OTP**, open any mail again |
 | 🔴 **🗑 Delete Email** | Remove an address (asks for confirmation) |
+| 🔐 **2FA Code** | Generate a time-based Authenticator code from a setup key |
 | **ℹ️ Help** | How it works plus live counters |
 
 Every forwarded mail shows the sender, subject and the extracted code, with
@@ -30,6 +31,16 @@ Reliability details:
 - Only `OWNER_ID` can use the bot; everyone else is ignored.
 - Mail is read with `mark_seen=False`, so your Gmail read state is untouched.
   Only INBOX is watched (not Spam).
+
+### Authenticator codes
+
+Tap **🔐 2FA কোড**, choose **Authenticator key যোগ করুন**, and send the Base32
+setup key from your authenticator app. The bot validates and encrypts the key in
+SQLite using a separate, permission-restricted local key file. It then shows the
+current six-digit TOTP code, which you can refresh or remove. Only the configured
+`OWNER_ID` can access this feature. The bot deletes the setup-key message when
+Telegram allows it; otherwise, delete it manually. Back up
+`/data/gmail-otp-bot/bot.db.totp.key` alongside the database to restore saved keys.
 
 ## Setup
 

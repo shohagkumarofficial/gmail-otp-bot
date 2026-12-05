@@ -1,6 +1,7 @@
 """Message texts (Telegram HTML)."""
 
 from html import escape
+import time
 
 from . import config, db
 
@@ -17,12 +18,18 @@ def help_text() -> str:
         "ℹ️ <b>How it works</b>\n\n"
         "1. Tap <b>➕ New Email</b> and pick a name.\n"
         "2. Use that address on any website.\n"
-        "3. The OTP or verification link is forwarded to this chat.\n\n"
+        "3. The OTP or verification link is forwarded to this chat.\n"
+        "4. Add an Authenticator setup key from <b>🔐 2FA Code</b> to generate TOTP codes.\n\n"
         f"📬 Mailbox: <code>{escape(config.BASE)}@{escape(config.DOMAIN)}</code>\n"
         f"📋 Active emails: <b>{db.count_active_aliases()}</b>\n"
         f"📥 Mails received: <b>{db.count_messages()}</b>\n"
         f"⏱ Checked every {config.POLL_SECONDS}s"
     )
+
+
+def totp_code(code: str, interval: int = 30) -> str:
+    remaining = interval - (int(time.time()) % interval)
+    return f"🔐 <b>Authenticator কোড</b>\n\n<code>{escape(code)}</code>\n\n⏳ নতুন কোড আসবে {remaining}s পরে"
 
 
 def alias_ready(alias) -> str:
