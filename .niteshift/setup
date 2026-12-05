@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve this repository under the checkout root, including multi-repo tasks.
+repo_name="$(basename "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)")"
+cd "${NITESHIFT_CHECKOUT_ROOT:-$(dirname "$(pwd)")}/$repo_name"
+
+# Match Docker's Python 3.12 runtime without changing Niteshift's tooling.
+python3.12 -m venv .venv
+requirements_hash="$(sha256sum requirements.txt | cut -d ' ' -f 1)"
+if [[ ! -f .venv/.requirements-hash ]] || \
+   [[ "$(cat .venv/.requirements-hash)" != "$requirements_hash" ]]; then
+  .venv/bin/python -m pip install -r requirements.txt
+  printf '%s\n' "$requirements_hash" > .venv/.requirements-hash
+fi
+.venv/bin/python -m pip check
+
+# Connections are short-lived; keep the task's SQLite state on durable storage.
+mkdir -p /data/gmail-otp-bot
